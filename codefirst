@@ -1,0 +1,161 @@
+#include <avr/io.h>
+#include <avr/interrupt.h>
+
+#define LED_BUILTIN 5
+#define D2 2
+#define D6 6
+#define D9 1
+
+typedef enum {
+    GPIO_INPUT=0,
+    GPIO_OUTPUT=1
+} GPIO_Dir;
+
+typedef enum {
+    GPIO_LOW=0,
+    GPIO_HIGH=1
+} GPIO_Level;
+
+typedef enum {
+    INT_0=0,
+    INT_1=1
+} ExtInt_Id;
+
+typedef enum {
+    EXT_INT_FALLING_EDGE=2,
+    EXT_INT_RISING_EDGE=3
+} ExtInt_Trigger;
+
+static void (*extint0_callback)(void)=0;
+static void (*timer0_callback)(void)=0;
+volatile uint8_t alarm_triggered=0;
+volatile uint32_t millisecond_ticks=0;
+
+void GPIO_Init(uint8_t pin,GPIO_Dir dir) {
+    if(dir==GPIO_OUTPUT) {
+        DDRB|=(1<<pin);
+    } else {
+        DDRB&=~(1<<pin);
+    }
+}
+
+void GPIO_Write(uint8_t pin,GPIO_Level level) {
+    if(level==GPIO_HIGH) {
+        PORTB|=(1<<pin);
+    } else {
+        PORTB&=~(1<<pin);
+    }
+}
+
+void ExtInt_Init(ExtInt_Id id,ExtInt_Trigger trigger,void (*callback)(void)) {
+    EICRA=(EICRA&0xF3)|(trigger<<ISC00);
+    EIMSK|=(1<<INT0);
+    extint0_callback=callback;
+}
+
+ISR(INT0_vect) {
+    if(extint0_callback!=0) {
+        extint0_callback();
+    }
+}
+
+void Timer0_InitCallback(void (*callback)(void)) {
+    TCCR0A|=(1<<WGM01);
+    OCR0A=249;
+    TIMSK0|=(1<<OCIE0A);
+    timer0_callback=callback;
+    TCCR0B|=(1<<CS01)|(1<<CS00);
+}
+
+ISR(TIMER0_COMPA_vect) {
+    if(timer0_callback!=0) {
+        timer0_callback();
+    }
+}
+
+void PWM_Init(void) {
+    DDRB|=(1<<D9);
+    TCCR1A|=(1<<COM1A1)|(1<<WGM11);
+    TCCR1B|=(1<<WGM13)|(1<<WGM12)|(1<<CS11);
+    ICR1=40000;
+}
+
+void Timer1_SetDutyCycleA(uint16_t val) {
+    OCR1A=val;
+}
+
+void PWM_SetDutyCycle(uint8_t duty) {
+    uint32_t val=((uint32_t)duty*ICR1)/255;
+    Timer1_SetDutyCycleA((uint16_t)val);
+}
+
+void ADC_Init(void) {
+    ADMUX=(1<<REFS0);
+    ADCSRA=(1<<ADEN)|(1<<ADPS2)|(1<<ADPS1)|(1<<ADPS0);
+}
+
+uint16_t ADC_Read(uint8_t channel) {
+    ADMUX=(ADMUX&0xF0)|(channel&0x0F);
+    ADCSRA|=(1<<ADSC);
+    while(ADCSRA&(1<<ADSC));
+    return ADC;
+}
+
+void OnButtonPress(void) {
+    if(alarm_triggered) {
+        alarm_triggered=0;
+        PORTB&=~(1<<LED_BUILTIN);
+        PORTD&=~(1<<D6);
+    }
+}
+
+void OnTimerTick(void) {
+    millisecond_ticks++;
+}
+
+void Delay(uint32_t ms) {
+    uint32_t start=millisecond_ticks;
+    while((millisecond_ticks-start)<ms);
+}
+
+int main(void) {
+    GPIO_Init(LED_BUILTIN,GPIO_OUTPUT);
+    DDRD|=(1<<D6);
+    DDRD&=~(1<<D2);
+    PORTD|=(1<<D2);
+   
+    ExtInt_Init(INT_0,EXT_INT_FALLING_EDGE,OnButtonPress);
+    Timer0_InitCallback(OnTimerTick);
+    PWM_Init();
+    ADC_Init();
+    sei();
+
+    uint8_t fade_value=0;
+    int8_t fade_direction=1;
+
+    while(1) {
+        uint16_t temp_raw=ADC_Read(0);
+        uint16_t ldr_raw=ADC_Read(1);
+
+        if(temp_raw>600||ldr_raw<300) {
+            alarm_triggered=1;
+        }
+
+        if(alarm_triggered) {
+            PWM_SetDutyCycle(fade_value);
+            fade_value+=fade_direction;
+            if(fade_value==255||fade_value==0) {
+                fade_direction=-fade_direction;
+            }
+            PORTD|=(1<<D6);
+            Delay(1);
+            PORTD&=~(1<<D6);
+            Delay(1);
+        } else {
+            PWM_SetDutyCycle(0);
+            PORTD&=~(1<<D6);
+            Delay(100);
+        }
+    }
+    return 0;
+}
